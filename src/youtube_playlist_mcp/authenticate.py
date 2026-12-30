@@ -6,12 +6,23 @@ Run this before using the MCP server:
 
 import sys
 
-from youtube_playlist_mcp.auth import authenticate_interactive, load_credentials
+from youtube_playlist_mcp.auth import (
+    AuthError,
+    LoginRequiredError,
+    authenticate_interactive,
+    get_credentials,
+)
 
 
 def main() -> None:
-    existing = load_credentials()
-    if existing:
+    try:
+        get_credentials()
+    except LoginRequiredError:
+        pass  # expected: logging in is what this script is for
+    except AuthError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+    else:
         print("Already authenticated — valid token found.")
         print("To re-authenticate, delete ~/.config/youtube-playlist-mcp/token.json")
         sys.exit(0)

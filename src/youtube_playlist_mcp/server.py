@@ -1,16 +1,26 @@
 """YouTube Playlist MCP Server.
 
 Exposes YouTube Data API v3 playlist operations as MCP tools
-via FastMCP. All tools return clean JSON-serializable dicts.
+via FastMCP. All tools return clean JSON-serializable dicts and raise
+ToolError on failure.
 """
 
 import logging
 import sys
+import threading
+from typing import Annotated, Literal
 
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
+from google.auth.exceptions import GoogleAuthError
+from pydantic import Field
 
-from youtube_playlist_mcp.auth import get_credentials
-from youtube_playlist_mcp.youtube import YouTubeClient, YouTubeAPIError
+from youtube_playlist_mcp.auth import (
+    LoginRequiredError,
+    explain_auth_failure,
+    get_credentials,
+)
+from youtube_playlist_mcp.youtube import YouTubeAPIError, YouTubeClient
 
 # Log to stderr only — stdout is reserved for MCP protocol
 logging.basicConfig(
@@ -22,44 +32,76 @@ logger = logging.getLogger(__name__)
 
 mcp = FastMCP("YouTube Playlist Manager")
 
+TOOL_ERRORS = (YouTubeAPIError, RuntimeError, GoogleAuthError)
+
+# Hints that let MCP clients ask the user before a risky call.
+READ_ONLY = {"readOnlyHint": True}
+ADDS = {"readOnlyHint": False, "destructiveHint": False}
+REORDERS = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True}
+DESTROYS = {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True}
+
+# Checked before a tool runs, so bad input never costs YouTube quota.
+Id = Annotated[str, Field(min_length=1)]
+VideoId = Annotated[
+    str, Field(pattern=r"^[A-Za-z0-9_-]+$", description="A video ID, not a link.")
+]
+Title = Annotated[str, Field(min_length=1, max_length=150)]
+Description = Annotated[str, Field(max_length=5000)]
+Privacy = Literal["public", "private", "unlisted"]
+Count = Annotated[int, Field(ge=1)]
+Position = Annotated[int, Field(ge=0)]
+
 _client: YouTubeClient | None = None
+_client_lock = threading.Lock()
 
 
 def _get_client() -> YouTubeClient:
     """Lazy-init the YouTube client with cached credentials."""
     global _client
-    if _client is None:
-        creds = get_credentials()
-        _client = YouTubeClient(creds)
-        logger.info("YouTube client initialized")
-    return _client
+    with _client_lock:
+        if _client is None:
+            creds = get_credentials()
+            _client = YouTubeClient(creds)
+            logger.info("YouTube client initialized")
+        return _client
 
 
-def _error_response(e: Exception) -> dict:
-    """Format an exception as a tool error response."""
-    if isinstance(e, YouTubeAPIError):
-        return {"error": str(e), "status_code": e.status_code}
-    return {"error": str(e)}
+def _tool_error(e: Exception) -> ToolError:
+    """Turn an exception into an error the MCP client sees as a failed call."""
+    global _client
+    if isinstance(e, GoogleAuthError):
+        e = explain_auth_failure(e)
+        if isinstance(e, LoginRequiredError):
+            _client = None  # so the next call picks up a new login
+    return ToolError(str(e))
 
 
-@mcp.tool()
-def list_playlists(max_results: int = 50) -> list[dict] | dict:
+@mcp.tool(annotations=READ_ONLY)
+def list_playlists(max_results: Count = 50) -> list[dict]:
     """List your YouTube playlists.
 
     Returns a list of playlists with fields: id, title, description,
     privacy (public/private/unlisted), item_count, published_at.
+
+    When the user asks to see their playlists, unless they want another format:
+    - Start with one line: the total and how many are private, public, unlisted.
+    - Group the playlists by topic, judging by title. Give each group a heading
+      with its playlist count, then a markdown table.
+    - Table columns: Playlist, Videos, Public. One playlist per row, most videos
+      first. Under Public write "yes" or "unlisted"; leave private ones blank.
+    - Include every playlist. Never run several together on one line.
 
     Args:
         max_results: Maximum number of playlists to return (default 50).
     """
     try:
         return _get_client().list_playlists(max_results=max_results)
-    except (YouTubeAPIError, RuntimeError) as e:
-        return _error_response(e)
+    except TOOL_ERRORS as e:
+        raise _tool_error(e) from e
 
 
-@mcp.tool()
-def get_playlist(playlist_id: str, max_items: int = 25) -> dict:
+@mcp.tool(annotations=READ_ONLY)
+def get_playlist(playlist_id: Id, max_items: Count = 25) -> dict:
     """Get detailed info about a specific playlist including its items.
 
     Returns: id, title, description, privacy, item_count, published_at,
@@ -72,12 +114,12 @@ def get_playlist(playlist_id: str, max_items: int = 25) -> dict:
     """
     try:
         return _get_client().get_playlist(playlist_id, max_items=max_items)
-    except (YouTubeAPIError, RuntimeError) as e:
-        return _error_response(e)
+    except TOOL_ERRORS as e:
+        raise _tool_error(e) from e
 
 
-@mcp.tool()
-def list_playlist_items(playlist_id: str, max_results: int = 50) -> list[dict] | dict:
+@mcp.tool(annotations=READ_ONLY)
+def list_playlist_items(playlist_id: Id, max_results: Count = 50) -> list[dict]:
     """List videos in a playlist with pagination.
 
     Returns a list of items, each with: playlist_item_id, video_id,
@@ -89,13 +131,13 @@ def list_playlist_items(playlist_id: str, max_results: int = 50) -> list[dict] |
     """
     try:
         return _get_client().list_playlist_items(playlist_id, max_results=max_results)
-    except (YouTubeAPIError, RuntimeError) as e:
-        return _error_response(e)
+    except TOOL_ERRORS as e:
+        raise _tool_error(e) from e
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDS)
 def create_playlist(
-    title: str, description: str = "", privacy: str = "private"
+    title: Title, description: Description = "", privacy: Privacy = "private"
 ) -> dict:
     """Create a new YouTube playlist.
 
@@ -109,16 +151,16 @@ def create_playlist(
     """
     try:
         return _get_client().create_playlist(title, description, privacy)
-    except (YouTubeAPIError, RuntimeError) as e:
-        return _error_response(e)
+    except TOOL_ERRORS as e:
+        raise _tool_error(e) from e
 
 
-@mcp.tool()
+@mcp.tool(annotations=DESTROYS)
 def update_playlist(
-    playlist_id: str,
-    title: str | None = None,
-    description: str | None = None,
-    privacy: str | None = None,
+    playlist_id: Id,
+    title: Title | None = None,
+    description: Description | None = None,
+    privacy: Privacy | None = None,
 ) -> dict:
     """Update a playlist's title, description, or privacy status.
 
@@ -132,14 +174,18 @@ def update_playlist(
         description: New description (optional).
         privacy: New privacy status — "public", "private", or "unlisted" (optional).
     """
+    if title is None and description is None and privacy is None:
+        raise ToolError(
+            "Nothing to update. Provide a title, description or privacy status."
+        )
     try:
         return _get_client().update_playlist(playlist_id, title, description, privacy)
-    except (YouTubeAPIError, RuntimeError) as e:
-        return _error_response(e)
+    except TOOL_ERRORS as e:
+        raise _tool_error(e) from e
 
 
-@mcp.tool()
-def delete_playlist(playlist_id: str, confirm: bool = False) -> dict:
+@mcp.tool(annotations=DESTROYS)
+def delete_playlist(playlist_id: Id, confirm: bool = False) -> dict:
     """Delete a YouTube playlist. This action is irreversible.
 
     You MUST set confirm=True to actually delete. Returns {"deleted": true}
@@ -150,19 +196,19 @@ def delete_playlist(playlist_id: str, confirm: bool = False) -> dict:
         confirm: Safety flag — must be True to proceed with deletion.
     """
     if not confirm:
-        return {
-            "error": "Deletion not confirmed. Set confirm=True to delete this playlist. "
+        raise ToolError(
+            "Deletion not confirmed. Set confirm=True to delete this playlist. "
             "This action is irreversible."
-        }
+        )
     try:
         return _get_client().delete_playlist(playlist_id)
-    except (YouTubeAPIError, RuntimeError) as e:
-        return _error_response(e)
+    except TOOL_ERRORS as e:
+        raise _tool_error(e) from e
 
 
-@mcp.tool()
+@mcp.tool(annotations=ADDS)
 def add_video_to_playlist(
-    playlist_id: str, video_id: str, position: int | None = None
+    playlist_id: Id, video_id: VideoId, position: Position | None = None
 ) -> dict:
     """Add a video to a playlist.
 
@@ -176,12 +222,12 @@ def add_video_to_playlist(
     """
     try:
         return _get_client().add_video_to_playlist(playlist_id, video_id, position)
-    except (YouTubeAPIError, RuntimeError) as e:
-        return _error_response(e)
+    except TOOL_ERRORS as e:
+        raise _tool_error(e) from e
 
 
-@mcp.tool()
-def remove_video_from_playlist(playlist_item_id: str) -> dict:
+@mcp.tool(annotations=DESTROYS)
+def remove_video_from_playlist(playlist_item_id: Id) -> dict:
     """Remove a video from a playlist.
 
     Use list_playlist_items to find the playlist_item_id first.
@@ -193,12 +239,12 @@ def remove_video_from_playlist(playlist_item_id: str) -> dict:
     """
     try:
         return _get_client().remove_video_from_playlist(playlist_item_id)
-    except (YouTubeAPIError, RuntimeError) as e:
-        return _error_response(e)
+    except TOOL_ERRORS as e:
+        raise _tool_error(e) from e
 
 
-@mcp.tool()
-def move_video_in_playlist(playlist_item_id: str, new_position: int) -> dict:
+@mcp.tool(annotations=REORDERS)
+def move_video_in_playlist(playlist_item_id: Id, new_position: Position) -> dict:
     """Move a video to a different position within its playlist.
 
     Returns the updated item: playlist_item_id, video_id, title, new_position.
@@ -210,12 +256,15 @@ def move_video_in_playlist(playlist_item_id: str, new_position: int) -> dict:
     """
     try:
         return _get_client().move_video_in_playlist(playlist_item_id, new_position)
-    except (YouTubeAPIError, RuntimeError) as e:
-        return _error_response(e)
+    except TOOL_ERRORS as e:
+        raise _tool_error(e) from e
 
 
-@mcp.tool()
-def search_videos(query: str, max_results: int = 10) -> list[dict] | dict:
+@mcp.tool(annotations=READ_ONLY)
+def search_videos(
+    query: Annotated[str, Field(min_length=1)],
+    max_results: Annotated[int, Field(ge=1, le=50)] = 10,
+) -> list[dict]:
     """Search YouTube for videos.
 
     Returns a list of results, each with: video_id, title, channel_title,
@@ -228,8 +277,8 @@ def search_videos(query: str, max_results: int = 10) -> list[dict] | dict:
     """
     try:
         return _get_client().search_videos(query, max_results=max_results)
-    except (YouTubeAPIError, RuntimeError) as e:
-        return _error_response(e)
+    except TOOL_ERRORS as e:
+        raise _tool_error(e) from e
 
 
 def main() -> None:

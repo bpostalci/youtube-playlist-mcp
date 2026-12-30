@@ -4,11 +4,15 @@ All methods return plain dicts — no raw API response objects leak out.
 Handles common error cases (quota exceeded, not found) with clear exceptions.
 """
 
+import json
 import logging
+from typing import NoReturn
 
+from google.oauth2.credentials import Credentials
+from google_auth_httplib2 import AuthorizedHttp
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
-from google.oauth2.credentials import Credentials
+from googleapiclient.http import HttpRequest, build_http
 
 logger = logging.getLogger(__name__)
 
@@ -24,16 +28,33 @@ class YouTubeAPIError(Exception):
         super().__init__(message)
 
 
-def _handle_http_error(e: HttpError) -> None:
+def _error_reason(e: HttpError) -> str:
+    """Return YouTube's machine-readable reason, e.g. "quotaExceeded"."""
+    try:
+        return json.loads(e.content)["error"]["errors"][0]["reason"]
+    except (ValueError, KeyError, IndexError, TypeError):
+        return ""
+
+
+def _handle_http_error(e: HttpError) -> NoReturn:
     """Convert HttpError into a YouTubeAPIError with a clear message."""
     status = e.resp.status
     if status == 403:
-        raise YouTubeAPIError(
-            "YouTube API quota exceeded (10,000 units/day default). "
-            "Wait until midnight Pacific Time or request a quota increase "
-            "in the Google Cloud Console.",
-            status_code=403,
-        ) from e
+        # YouTube uses 403 for quota, rate limits and permission problems alike.
+        reason = _error_reason(e)
+        if reason in ("quotaExceeded", "dailyLimitExceeded"):
+            message = (
+                "YouTube API daily quota exceeded. "
+                "Wait until midnight Pacific Time or request a quota increase "
+                "in the Google Cloud Console."
+            )
+        elif reason in ("rateLimitExceeded", "userRateLimitExceeded"):
+            message = "Too many requests to YouTube at once. Wait a moment and retry."
+        else:
+            message = (
+                f"YouTube refused the request ({reason or 'HTTP 403'}): {e.reason}"
+            )
+        raise YouTubeAPIError(message, status_code=403) from e
     if status == 404:
         raise YouTubeAPIError(
             "Resource not found — the playlist, video, or item ID may be invalid.",
@@ -49,10 +70,19 @@ class YouTubeClient:
     """Wrapper around the YouTube Data API v3."""
 
     def __init__(self, credentials: Credentials):
+        # FastMCP runs tools in parallel threads and httplib2.Http is not
+        # thread-safe, so every request gets its own connection.
+        def new_http() -> AuthorizedHttp:
+            return AuthorizedHttp(credentials, http=build_http())
+
+        def build_request(_shared_http, *args, **kwargs) -> HttpRequest:
+            return HttpRequest(new_http(), *args, **kwargs)
+
         self._service = build(
             API_SERVICE_NAME,
             API_VERSION,
-            credentials=credentials,
+            http=new_http(),
+            requestBuilder=build_request,
             cache_discovery=False,
         )
 
@@ -174,7 +204,7 @@ class YouTubeClient:
         try:
             # Fetch current state to preserve unchanged fields
             current = self._service.playlists().list(
-                part="snippet,status", id=playlist_id
+                part="snippet,status,localizations", id=playlist_id
             ).execute()
 
             if not current.get("items"):
@@ -203,8 +233,24 @@ class YouTubeClient:
                 },
             }
 
+            # YouTube clears the default language and translations when an
+            # update leaves them out, so send them back.
+            part = "snippet,status"
+            language = snippet.get("defaultLanguage")
+            localizations = item.get("localizations")
+            if language:
+                body["snippet"]["defaultLanguage"] = language
+            if language and localizations:
+                if language in localizations:
+                    localizations[language] = {
+                        "title": body["snippet"]["title"],
+                        "description": body["snippet"]["description"],
+                    }
+                body["localizations"] = localizations
+                part += ",localizations"
+
             response = self._service.playlists().update(
-                part="snippet,status", body=body
+                part=part, body=body
             ).execute()
 
             return {
